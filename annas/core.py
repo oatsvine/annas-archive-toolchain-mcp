@@ -155,6 +155,8 @@ def download(
 
     assert download_path is not None, f"Failed to download valid artifact: {last_error}"
     assert raw_path is not None, f"Failed to retain raw artifact: {last_error}"
+
+    # TODO: Spin off pure processing logic below into util.py
     detected_extension = detect_extension(download_path)
     assert detected_extension is not None, "Unable to detect downloaded file format"
     document_metadata = document_metadata_from_path(download_path)
@@ -192,6 +194,7 @@ def download(
         md5=md5_value,
         normalized_path=download_path,
         raw_path=raw_path,
+        # TODO: Spin off post-download fields below into util.py ProcessingResult (or similar) pytantic model. Remove from core download. New model must be defined in higher abstractions to combine download and processing results using composition. Processing not in scope of core download.
         markdown_path=markdown_path,
         document_metadata=document_metadata,
         markdown=markdown,
