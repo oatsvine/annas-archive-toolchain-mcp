@@ -23,6 +23,7 @@ from rich.text import Text
 from annas.common import work_dir_callback
 from annas.core import (
     download as core_download,
+    first_markdown_path,
     search_catalog as core_search_catalog,
     search_downloaded_text as core_search_downloaded_text,
 )
@@ -35,6 +36,8 @@ from annas.store import (
     query_chunks,
     write_chunk_snapshot,
 )
+from annas.util import document_metadata_from_path, process_document
+
 console = Console()
 
 app = typer.Typer(help="CLI for Anna's Archive helpers.")
@@ -96,7 +99,10 @@ def search_catalog(
         lang = entry.language_code or entry.language or "?"
         year = str(entry.year) if entry.year is not None else "—"
         category = entry.category or ""
-        title_text = Text(entry.title or "Untitled", overflow="fold")
+        title = entry.title or "Untitled"
+        if entry.source:
+            title += f" - {entry.source}"
+        title_text = Text(title, overflow="fold")
         if entry.url:
             title_text.stylize(f"link {entry.url}")
         table.add_row(title_text, format_size, lang, year, category, entry.md5)
@@ -148,39 +154,88 @@ def download(
             help="Emit raw JSON instead of a table (useful for scripting)",
         ),
     ] = False,
-) -> Path:
+    no_processing: Annotated[
+        bool,
+        typer.Option(
+            "--no-processing",
+            help="Skip document processing and chunk ingestion",
+        ),
+    ] = False,
+    no_chunking: Annotated[
+        bool,
+        typer.Option(
+            "--no-chunking",
+            help="(Deprecated) Alias for --no-processing",
+        ),
+    ] = False,
+) -> None:
     """Download a file by md5, normalize artifacts, and optionally ingest chunks."""
 
-    result = core_download(
+    download_result = core_download(
         md5=md5,
         work_dir=work_dir,
         secret_key=secret_key,
+    )
+    if no_processing:
+        logger.info("Download complete (no processing)", md5=download_result.md5)
+        if output_json:
+            payload: Dict[str, str] = {
+                "normalized": str(download_result.normalized_path),
+                "raw": str(download_result.raw_path),
+            }
+            print(json.dumps(payload))
+            return
+        print(download_result.raw_path)
+        return
+
+    markdown_path = first_markdown_path(
+        work_dir, download_result.md5, download_result.normalized_path.stem
+    )
+    processing = process_document(
+        download_result.normalized_path,
+        markdown_path=markdown_path,
+        metadata=document_metadata_from_path(download_result.normalized_path),
         ocr_limit=ocr_limit,
     )
+    if no_chunking:
+        logger.info("Download complete (no chunking)", md5=download_result.md5)
+        if output_json:
+            payload: Dict[str, str] = {
+                "markdown": str(markdown_path),
+                "normalized": str(download_result.normalized_path),
+                "raw": str(download_result.raw_path),
+            }
+            print(json.dumps(payload))
+            return
+        print(markdown_path)
+        return
     chunk_path = write_chunk_snapshot(
-        work_dir, result.md5, result.elements, result.document_metadata
+        work_dir,
+        download_result.md5,
+        processing.elements,
+        processing.document_metadata,
     )
     if collection:
         client = get_or_create_chroma(work_dir)
         load_elements(
             work_dir,
-            result.md5,
-            result.elements,
+            download_result.md5,
+            processing.elements,
             collection,
-            result.document_metadata,
+            processing.document_metadata,
             client=client,
         )
-    logger.info("Download complete", md5=result.md5)
+    logger.info("Download complete", md5=download_result.md5)
     if output_json:
         payload: Dict[str, str] = {
-            "markdown": str(result.markdown_path),
-            "normalized": str(result.normalized_path),
-            "raw": str(result.raw_path),
+            "markdown": str(processing.markdown_path),
+            "normalized": str(download_result.normalized_path),
+            "raw": str(download_result.raw_path),
             "chunks": str(chunk_path),
-            "detected_extension": result.detected_extension,
+            "detected_extension": processing.detected_extension,
         }
         print(json.dumps(payload))
-        return result.normalized_path
+        return
     artifact_table = Table(
         title="Saved Artifacts",
         box=box.MINIMAL_HEAVY_HEAD,
@@ -189,12 +244,11 @@ def download(
     )
     artifact_table.add_column("Artifact", style="bold")
     artifact_table.add_column("Path", overflow="fold")
-    artifact_table.add_row("Markdown", str(result.markdown_path))
-    artifact_table.add_row("Normalized", str(result.normalized_path))
-    artifact_table.add_row("Raw download", str(result.raw_path))
+    artifact_table.add_row("Markdown", str(processing.markdown_path))
+    artifact_table.add_row("Normalized", str(download_result.normalized_path))
+    artifact_table.add_row("Raw download", str(download_result.raw_path))
     artifact_table.add_row("Chunks (jsonl)", str(chunk_path))
     console.print(artifact_table)
-    return result.normalized_path
 
 
 @app.command()

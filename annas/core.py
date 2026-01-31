@@ -12,7 +12,7 @@ import re
 import shutil
 import unicodedata
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, cast
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
 import backoff
@@ -21,20 +21,13 @@ import mobi
 import requests
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
-from unstructured.documents.elements import Element, ElementMetadata
-from unstructured.partition.auto import partition
 
 from annas.scrape import ANNAS_BASE_URL, SearchResult, scrape_search_results
-from annas.store import DocumentMetadata
-from annas.util import compute_pdf_ocr_ratio, detect_extension, elements_to_markdown
+from annas.util import ArtifactValidationError, detect_extension, document_metadata_from_path
 
 FAST_DOWNLOAD_ENDPOINT = f"{ANNAS_BASE_URL}/dyn/api/fast_download.json"
 MD5_PATTERN = re.compile(r"[0-9a-f]{32}", re.IGNORECASE)
 ANNA_BRAND_PATTERN = re.compile(r"anna[’']?s archive", re.IGNORECASE)
-
-
-class ArtifactValidationError(RuntimeError):
-    """Raised when a downloaded artifact fails structural validation."""
 
 
 class DownloadResult(BaseModel):
@@ -45,12 +38,7 @@ class DownloadResult(BaseModel):
     md5: str = Field(pattern=r"^[0-9a-f]{32}$")
     normalized_path: Path
     raw_path: Path
-    markdown_path: Path
-    document_metadata: DocumentMetadata
-    markdown: str
-    elements: List[Element]
     detected_extension: str
-    ocr_ratio: Optional[float] = None
 
 
 def search_catalog(query: str, *, limit: int = 20) -> List[SearchResult]:
@@ -69,17 +57,14 @@ def download(
     work_dir: Path,
     secret_key: str,
     *,
-    ocr_limit: Optional[float] = None,
     session: Optional[requests.Session] = None,
 ) -> DownloadResult:
-    """Download an artifact, normalize, and render markdown.
+    """Download an artifact and return normalized paths.
 
     All console concerns are handled by the CLI wrapper; this function raises on any
-    failure and writes artifacts into ``work_dir/<md5>/``.
+    failure and writes artifacts into ``work_dir/<md5>/``. Post-download processing
+    (partitioning, markdown rendering, ingestion) is delegated to higher layers.
     """
-
-    if ocr_limit is not None:
-        assert 0.0 <= ocr_limit <= 1.0, "ocr_limit must be between 0.0 and 1.0"
 
     assert work_dir.exists() and work_dir.is_dir(), "work_dir must exist"
     md5_value = _validate_md5(md5)
@@ -156,51 +141,14 @@ def download(
     assert download_path is not None, f"Failed to download valid artifact: {last_error}"
     assert raw_path is not None, f"Failed to retain raw artifact: {last_error}"
 
-    # TODO: Spin off pure processing logic below into util.py
     detected_extension = detect_extension(download_path)
     assert detected_extension is not None, "Unable to detect downloaded file format"
-    document_metadata = document_metadata_from_path(download_path)
-    logger.debug("Detected document metadata {}", document_metadata)
-    strategy = "hi_res" if download_path.suffix.lower() == ".pdf" else "fast"
-    elements = partition(
-        filename=str(download_path),
-        strategy=strategy,
-        metadata_filename=document_metadata.filename,
-    )
-
-    ocr_ratio: Optional[float] = None
-    if strategy == "hi_res" and ocr_limit is not None:
-        ocr_ratio = compute_pdf_ocr_ratio(
-            download_path,
-            document_metadata.filename,
-            elements,
-        )
-        if ocr_ratio is not None and ocr_ratio > ocr_limit:
-            raise ArtifactValidationError(
-                (
-                    "PDF relies on OCR for {:.1%} of extracted text, exceeding limit {:.1%}"
-                ).format(ocr_ratio, ocr_limit)
-            )
-        logger.debug(
-            "Computed OCR ratio {:.3f} for {filename}",
-            ocr_ratio or 0.0,
-            filename=document_metadata.filename,
-        )
-    markdown = elements_to_markdown(elements)
-    markdown_path = first_markdown_path(work_dir, md5_value, download_path.stem)
-    markdown_path.write_text(markdown, encoding="utf-8")
 
     return DownloadResult(
         md5=md5_value,
         normalized_path=download_path,
         raw_path=raw_path,
-        # TODO: Spin off post-download fields below into util.py ProcessingResult (or similar) pytantic model. Remove from core download. New model must be defined in higher abstractions to combine download and processing results using composition. Processing not in scope of core download.
-        markdown_path=markdown_path,
-        document_metadata=document_metadata,
-        markdown=markdown,
-        elements=[cast(Element, el) for el in elements],
         detected_extension=detected_extension,
-        ocr_ratio=ocr_ratio,
     )
 
 
@@ -285,37 +233,6 @@ def sanitize_filename(filename: str, md5: str) -> str:
     allowed = max(8, max_len - (len(extension) + 1 if extension else 0))
     truncated = slug_body[:allowed]
     return f"{truncated}.{extension}" if extension else truncated
-
-
-def document_metadata_from_path(path: Path) -> DocumentMetadata:
-    stem, extension = _split_extension(path.name)
-    components = [part for part in stem.split("__") if part]
-    size_bytes = path.stat().st_size if path.exists() else None
-    format_label = extension or path.suffix.lstrip(".").lower() or "bin"
-    if not components:
-        return DocumentMetadata(
-            author=None,
-            title=path.stem,
-            filename=path.name,
-            extras=[],
-            format=format_label,
-            size_bytes=size_bytes,
-        )
-    author_slug = components[0]
-    title_slug = components[1] if len(components) > 1 else components[0]
-    extras = components[2:]
-    normalized_author = _deslug(author_slug) or None
-    normalized_title = _deslug(title_slug) or path.stem
-    normalized_extras = [_deslug(part) for part in extras if part]
-
-    return DocumentMetadata(
-        author=normalized_author,
-        title=normalized_title,
-        filename=path.name,
-        extras=normalized_extras,
-        format=format_label,
-        size_bytes=size_bytes,
-    )
 
 
 def first_markdown_path(work_dir: Path, md5: str, stem: Optional[str] = None) -> Path:
@@ -533,11 +450,6 @@ def _extract_isbns(value: str) -> List[str]:
             continue
         cleaned.append(digits.lower())
     return cleaned
-
-
-def _deslug(value: str) -> str:
-    words = value.replace("_", " ").strip()
-    return words.title() if words else ""
 
 
 def _extensions_match(expected: str, detected: str) -> bool:

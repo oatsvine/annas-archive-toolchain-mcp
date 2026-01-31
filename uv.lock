@@ -90,7 +90,6 @@ requires-dist = [
     { name = "requests" },
     { name = "rich" },
     { name = "typer-slim", specifier = ">=0.20.0" },
-    { name = "unstructured" },
     { name = "unstructured", extras = ["md", "epub", "docx"] },
     { name = "unstructured", extras = ["pdf"], marker = "extra == 'pdf'" },
 ]

@@ -4,12 +4,29 @@ from pathlib import Path
 from typing import List, Optional, Sequence, cast
 
 from loguru import logger
+from pydantic import BaseModel, ConfigDict, Field
 from unstructured.documents.elements import Element, ElementMetadata, ListItem, Title
 from unstructured.file_utils.filetype import detect_filetype
 from unstructured.partition.auto import partition
-from unstructured.staging.base import element_to_md
 
-from annas.store import ElementLike
+from annas.store import DocumentMetadata, ElementLike
+
+
+class ArtifactValidationError(RuntimeError):
+    """Raised when an artifact fails structural or content validation."""
+
+
+class ProcessingResult(BaseModel):
+    """Structured outcome of transforming a downloaded document."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
+
+    markdown_path: Path
+    document_metadata: DocumentMetadata
+    markdown: str
+    elements: List[Element]
+    detected_extension: str = Field(min_length=1)
+    ocr_ratio: Optional[float] = None
 
 
 def count_text_characters(elements: Sequence[ElementLike]) -> int:
@@ -85,6 +102,40 @@ def compute_pdf_ocr_ratio(
     return (hi_chars - fast_chars) / hi_chars
 
 
+def document_metadata_from_path(path: Path) -> DocumentMetadata:
+    """Parse a sanitized filename into structured document metadata."""
+
+    stem = path.stem
+    extension = path.suffix.lstrip(".").lower() or "bin"
+    components = [part for part in stem.split("__") if part]
+    size_bytes = path.stat().st_size if path.exists() else None
+    if not components:
+        return DocumentMetadata(
+            author=None,
+            title=path.stem,
+            filename=path.name,
+            extras=[],
+            format=extension,
+            size_bytes=size_bytes,
+        )
+
+    author_slug = components[0]
+    title_slug = components[1] if len(components) > 1 else components[0]
+    extras = components[2:]
+    normalized_author = _deslug(author_slug) or None
+    normalized_title = _deslug(title_slug) or path.stem
+    normalized_extras = [_deslug(part) for part in extras if part]
+
+    return DocumentMetadata(
+        author=normalized_author,
+        title=normalized_title,
+        filename=path.name,
+        extras=normalized_extras,
+        format=extension,
+        size_bytes=size_bytes,
+    )
+
+
 def elements_to_markdown(elements: Sequence[ElementLike]) -> str:
     """Render unstructured elements into lightweight Markdown.
 
@@ -129,9 +180,8 @@ def elements_to_markdown(elements: Sequence[ElementLike]) -> str:
                 lines.append("")
             continue
 
-        rendered: str
         if isinstance(element, Element):
-            rendered = element_to_md(element).strip()
+            rendered = str(getattr(element, "text", "")).strip()
         else:
             rendered = str(raw_text).strip()
         if not rendered:
@@ -175,3 +225,74 @@ def detect_extension(path: Path) -> Optional[str]:
 
     suffix = path.suffix.lower().lstrip(".")
     return suffix or None
+
+
+def process_document(
+    path: Path,
+    *,
+    markdown_path: Path,
+    metadata: Optional[DocumentMetadata] = None,
+    ocr_limit: Optional[float] = None,
+) -> ProcessingResult:
+    """Partition a document, render markdown, and enforce OCR limits when configured.
+
+    Args:
+        path: Path to the normalized document to process.
+        markdown_path: Destination path for rendered markdown.
+        metadata: Optional precomputed metadata; inferred from the path when omitted.
+        ocr_limit: When set for PDFs, raise if OCR-derived text exceeds this fraction.
+
+    Raises:
+        ArtifactValidationError: When OCR reliance exceeds ``ocr_limit``.
+        AssertionError: When ``ocr_limit`` is outside ``[0.0, 1.0]``.
+    """
+
+    if ocr_limit is not None:
+        assert 0.0 <= ocr_limit <= 1.0, "ocr_limit must be between 0.0 and 1.0"
+
+    if not path.exists():
+        raise FileNotFoundError(path)
+
+    detected_extension = detect_extension(path)
+    if detected_extension is None:
+        raise ArtifactValidationError(f"Unable to detect downloaded file format: {path}")
+
+    document_metadata = metadata or document_metadata_from_path(path)
+    strategy = "hi_res" if path.suffix.lower() == ".pdf" else "fast"
+    elements = partition(
+        filename=str(path),
+        strategy=strategy,
+        metadata_filename=document_metadata.filename,
+    )
+
+    ocr_ratio: Optional[float] = None
+    if strategy == "hi_res" and ocr_limit is not None:
+        ocr_ratio = compute_pdf_ocr_ratio(
+            path,
+            document_metadata.filename,
+            elements,
+        )
+        if ocr_ratio is not None and ocr_ratio > ocr_limit:
+            raise ArtifactValidationError(
+                (
+                    "PDF relies on OCR for {:.1%} of extracted text, exceeding limit {:.1%}"
+                ).format(ocr_ratio, ocr_limit)
+            )
+
+    markdown = elements_to_markdown(elements)
+    markdown_path.parent.mkdir(parents=True, exist_ok=True)
+    markdown_path.write_text(markdown, encoding="utf-8")
+
+    return ProcessingResult(
+        markdown_path=markdown_path,
+        document_metadata=document_metadata,
+        markdown=markdown,
+        elements=[cast(Element, el) for el in elements],
+        detected_extension=detected_extension,
+        ocr_ratio=ocr_ratio,
+    )
+
+
+def _deslug(value: str) -> str:
+    words = value.replace("_", " ").strip()
+    return words.title() if words else ""
